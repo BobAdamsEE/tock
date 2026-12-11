@@ -40,6 +40,7 @@ use segger::rtt::SeggerRttMemory;
 mod bl_reboot;
 #[path = "../../sam_v71_xult/src/credentials.rs"]
 mod credentials;
+mod lin;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -106,6 +107,8 @@ struct Chameleon {
     sdmmc: &'static capsules_extra::sdmmc::SdmmcDriver<'static, SdHost>,
     /// Reboot-into-bootloader driver, restricted to the signed UDS app.
     bl_reboot: &'static bl_reboot::BootloaderReboot<'static>,
+    /// LIN A master (USART1, U6).
+    lin: &'static lin::LinDriver<'static>,
     /// Scheduler.
     scheduler: &'static RoundRobinSched<'static>,
     /// SysTick for preemptive scheduling.
@@ -123,6 +126,7 @@ impl SyscallDriverLookup for Chameleon {
             capsules_extra::can::DRIVER_NUM => f(Some(self.can)),
             capsules_extra::sdmmc::DRIVER_NUM => f(Some(self.sdmmc)),
             bl_reboot::DRIVER_NUM => f(Some(self.bl_reboot)),
+            lin::DRIVER_NUM => f(Some(self.lin)),
             _ => f(None),
         }
     }
@@ -202,7 +206,9 @@ fn safe_state(p: &Atsamv71q21bDefaultPeripherals) {
         drive(p.pd.pin(pin), false); // LSO0-3 ENABLE and IN
     }
 
-    // Transceivers. LIN stays disabled, as nothing here drives LIN yet.
+    // Transceivers. LIN A stays disabled until an app enables it through
+    // `lin`, which raises EN once USART1 is idling recessive. LIN B has no
+    // driver yet.
     drive(p.pa.pin(22), false); // LINA EN
     drive(p.pd.pin(17), false); // LINB EN
     drive(p.pc.pin(11), false); // CANB_SILENT: normal mode
@@ -428,6 +434,48 @@ pub unsafe fn main() {
     kernel::deferred_call::DeferredCallClient::register(&peripherals.mcan1);
 
     // -----------------------------------------------------------------------
+    // LIN A master (USART1 -> U6 NCV7321 -> J1.21)
+    // -----------------------------------------------------------------------
+    // PB4 is TDI after reset; CCFG_SYSIO bit 4 hands it to the PIO so that
+    // USART1 TXD can have it. SWD does not use TDI.
+    pmc::PMC.enable_peripheral_clock(samv71q21b::uart::USART1_PID);
+    {
+        let ccfg_sysio = 0x4008_8114 as *mut u32;
+        core::ptr::write_volatile(
+            ccfg_sysio,
+            core::ptr::read_volatile(ccfg_sysio) | (1u32 << 4),
+        );
+    }
+    // RXD (PA21, Peripheral A). U6's RXD is open drain and nothing on the
+    // board pulls LINA-uC.RX up, so the internal pull-up must stay on.
+    peripherals
+        .pa
+        .pin(21)
+        .select_peripheral(PeripheralFunction::A);
+    peripherals.pa.pin(21).enable_pull_up();
+    // TXD (PB4, Peripheral D). U6 has its own pull-up on TXD.
+    peripherals
+        .pb
+        .pin(4)
+        .select_peripheral(PeripheralFunction::D);
+    cortexm7::nvic::Nvic::new(samv71q21b::uart::USART1_PID).enable();
+
+    let lin_buffer = static_init!([u8; 8], [0; 8]);
+    let lin = static_init!(
+        lin::LinDriver<'static>,
+        lin::LinDriver::new(
+            &peripherals.usart1,
+            peripherals.pa.pin(22),
+            board_kernel.create_grant(
+                lin::DRIVER_NUM,
+                &create_capability!(capabilities::MemoryAllocationCapability)
+            ),
+            lin_buffer,
+        )
+    );
+    peripherals.usart1.set_lin_client(lin);
+
+    // -----------------------------------------------------------------------
     // Reboot-into-bootloader capsule
     // -----------------------------------------------------------------------
     let gpbr = static_init!(samv71q21b::gpbr::Gpbr, samv71q21b::gpbr::Gpbr::new());
@@ -457,6 +505,7 @@ pub unsafe fn main() {
         can,
         sdmmc,
         bl_reboot,
+        lin,
         scheduler,
         systick: cortexm7::systick::SysTick::new_with_calibration(300_000_000),
     };
